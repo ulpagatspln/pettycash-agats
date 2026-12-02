@@ -18,10 +18,13 @@ import {
   fetchAllRequests, createRequest, updateRequest, approveRequest, completeRequest
 } from './firebase';
 import { compressImage } from './compressImage';
+import { toFirebaseEmail } from './loginAccount';
 
-// Sandi manager: membuka edit, hapus, approve, tolak, dan pencatatan pemasukan.
+// Sandi manager untuk akun bersama admin: membuka edit, hapus, approve, tolak, dan pemasukan.
 // Hanya dicek di browser, bukan pengaman database.
 const EDIT_PASSWORD = 'Agats@123';
+// Login dengan username "manager" langsung mendapat semua akses tanpa sandi tambahan
+const MANAGER_EMAIL = toFirebaseEmail('manager');
 
 const CRITERIA_LIST = [
   "Pemeliharaan kendaraan bermotor, bahan bakar kendaraan bermotor, dan biaya tol",
@@ -75,11 +78,13 @@ const emptyRequestForm = (requester = '') => ({
   requester, date: todayLocal(), criteria: 'Bahan makanan dan Konsumsi', description: '', amount: ''
 });
 const emptyIncomeForm = () => ({ date: todayLocal(), description: '', amount: '' });
+const emptyExpenseForm = () => ({ date: todayLocal(), criteria: 'Bahan makanan dan Konsumsi', description: '', amount: '', photo: null });
 const closedAuthModal = { show: false, pendingAction: null, data: null, password: '', error: '' };
 
 export default function PettyCashApp() {
   // Login State
   const [isLoggedIn, setIsLoggedIn] = useState(false);
+  const [isManager, setIsManager] = useState(false);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [loginData, setLoginData] = useState({ username: '', password: '' });
   const [loginError, setLoginError] = useState('');
@@ -95,6 +100,8 @@ export default function PettyCashApp() {
   const [entryMode, setEntryMode] = useState('request');
   const [requestForm, setRequestForm] = useState(emptyRequestForm());
   const [incomeForm, setIncomeForm] = useState(emptyIncomeForm());
+  const [expenseForm, setExpenseForm] = useState(emptyExpenseForm());
+  const expenseFileInputRef = useRef(null);
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
   const [mainMenu, setMainMenu] = useState('input');
   const [searchQuery, setSearchQuery] = useState('');
@@ -135,7 +142,10 @@ export default function PettyCashApp() {
   const years = Array.from({ length: 5 }, (_, i) => currentDate.getFullYear() - 2 + i);
 
   useEffect(() => subscribeAuth((user) => {
+    const manager = user?.email === MANAGER_EMAIL;
     setIsLoggedIn(!!user);
+    setIsManager(manager);
+    setEntryMode(manager ? 'expense' : 'request');
     setIsAuthReady(true);
     if (!user) {
       setIsAuthorized(false);
@@ -293,12 +303,13 @@ export default function PettyCashApp() {
   };
 
   const triggerProtectedAction = (action, item) => {
-    if (isAuthorized) openProtected(action, item);
+    if (isManager || isAuthorized) openProtected(action, item);
     else setAuthModal({ ...closedAuthModal, show: true, pendingAction: action, data: item ?? null });
   };
 
   const changeEntryMode = (mode) => {
     if (mode === 'income') triggerProtectedAction('income');
+    else if (mode === 'expense' && isManager) setEntryMode('expense');
     else setEntryMode('request');
   };
 
@@ -403,6 +414,45 @@ export default function PettyCashApp() {
     };
     const saved = await runAction('mencatat pemasukan', () => saveTransaction(transaction), "Pemasukan tercatat!");
     if (saved) setIncomeForm(emptyIncomeForm());
+  };
+
+  // Pengeluaran langsung oleh manager: tanpa pengajuan dan approval, foto opsional
+  const handleExpensePhoto = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      setIsScanning(true);
+      const photo = await compressImage(file);
+      setExpenseForm(prev => ({ ...prev, photo }));
+    } catch (error) {
+      console.error("Gagal memproses foto:", error);
+      showToast("Gagal memproses gambar.", "error");
+    } finally {
+      setIsScanning(false);
+      if (expenseFileInputRef.current) expenseFileInputRef.current.value = '';
+    }
+  };
+
+  const handleExpenseSubmit = async (e) => {
+    e.preventDefault();
+    if (!isManager) return;
+    const amount = parseFloat(expenseForm.amount);
+    if (!expenseForm.description.trim() || !(amount > 0)) { showToast("Isi uraian dan nominal pengeluaran.", "error"); return; }
+    const transaction = {
+      id: Date.now().toString(),
+      date: expenseForm.date,
+      type: 'Pengeluaran',
+      wallet: MAIN_WALLET,
+      petugas: 'Manager',
+      criteria: expenseForm.criteria,
+      amount,
+      description: expenseForm.description.trim(),
+      timestamp: new Date().toISOString(),
+      hasReceipt: !!expenseForm.photo,
+      receiptUrl: ''
+    };
+    const saved = await runAction('mencatat pengeluaran', () => saveTransaction(transaction, expenseForm.photo), "Pengeluaran tercatat!");
+    if (saved) setExpenseForm(prev => ({ ...emptyExpenseForm(), criteria: prev.criteria }));
   };
 
   const confirmApprove = async () => {
@@ -594,7 +644,9 @@ export default function PettyCashApp() {
     periodData.filteredJournal.forEach(t => {
       if (t.type !== 'Pengeluaran') return;
       kriteriaMap[t.criteria] = (kriteriaMap[t.criteria] || 0) + t.amount;
-      const who = TL_LIST.includes(t.petugas) ? t.petugas : 'Data lama (sebelum pengajuan)';
+      const who = TL_LIST.includes(t.petugas) ? t.petugas
+        : t.petugas === 'Manager' ? 'Manager (input langsung)'
+        : 'Data lama (sebelum pengajuan)';
       tlMap[who] = (tlMap[who] || 0) + t.amount;
     });
     const toList = (map) => Object.entries(map).map(([name, amount]) => ({
@@ -905,7 +957,7 @@ export default function PettyCashApp() {
             {brandMark()}
             <div className="min-w-0">
               <h1 className="text-base font-bold truncate">Cash Card</h1>
-              <p className="text-xs text-muted truncate">Petty Cash ULP Agats</p>
+              <p className="text-xs text-muted truncate">{isManager ? <span className="text-lime font-semibold">Masuk sebagai Manager</span> : 'Petty Cash ULP Agats'}</p>
             </div>
           </div>
 
@@ -947,7 +999,9 @@ export default function PettyCashApp() {
 
                 <div className="mt-5 grid grid-cols-4 gap-px rounded-2xl overflow-hidden">
                   {[
-                    { label: 'Ajukan', icon: PlusCircle, onClick: () => setEntryMode('request') },
+                    isManager
+                      ? { label: 'Keluar', icon: ArrowUpRight, onClick: () => setEntryMode('expense') }
+                      : { label: 'Ajukan', icon: PlusCircle, onClick: () => setEntryMode('request') },
                     { label: 'Masuk', icon: ArrowDownLeft, onClick: () => changeEntryMode('income') },
                     { label: 'Pengajuan', icon: ClipboardList, onClick: () => setMainMenu('requests') },
                     { label: 'Jurnal', icon: FileText, onClick: () => setMainMenu('journal') }
@@ -975,9 +1029,67 @@ export default function PettyCashApp() {
             </div>
 
             <section className="card p-5 sm:p-7 min-w-0">
-              <Segmented label="Jenis input" value={entryMode} onChange={changeEntryMode} options={[{ value: 'request', label: 'Pengajuan TL' }, { value: 'income', label: 'Pemasukan', icon: isAuthorized ? null : Lock }]} />
+              <div className="overflow-x-auto hide-scrollbar -mx-1 px-1">
+                <Segmented label="Jenis input" className="min-w-max" value={entryMode} onChange={changeEntryMode} options={[
+                  ...(isManager ? [{ value: 'expense', label: 'Pengeluaran' }] : []),
+                  { value: 'request', label: 'Pengajuan TL' },
+                  { value: 'income', label: 'Pemasukan', icon: isManager || isAuthorized ? null : Lock }
+                ]} />
+              </div>
 
-              {entryMode === 'request' ? (
+              {entryMode === 'expense' && isManager ? (
+                <form onSubmit={handleExpenseSubmit} className="mt-6 space-y-5">
+                  <div>
+                    <h2 className="text-lg font-bold">Catat pengeluaran</h2>
+                    <p className="mt-0.5 text-xs text-muted">Langsung memotong saldo, tanpa pengajuan dan approval.</p>
+                  </div>
+
+                  <div>
+                    <label htmlFor="expense-amount" className="block text-xs font-semibold text-muted mb-2">Nominal</label>
+                    <div className="flex items-baseline gap-2 px-4 py-3 bg-raised rounded-2xl border border-transparent focus-within:border-lime transition-colors">
+                      <span className="text-xl font-bold text-faint">Rp</span>
+                      <MoneyInput id="expense-amount" required placeholder="0" value={expenseForm.amount} onChange={amount => setExpenseForm({ ...expenseForm, amount })} className="tabular w-full min-w-0 bg-transparent text-[28px] font-bold tracking-tight outline-none placeholder:text-faint" />
+                    </div>
+                  </div>
+
+                  <Field label="Uraian / keterangan" htmlFor="expense-description">
+                    <input id="expense-description" type="text" required placeholder="Contoh: Beli token listrik kantor" value={expenseForm.description} onChange={e => setExpenseForm({ ...expenseForm, description: e.target.value })} className="input" />
+                  </Field>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                    <Field label="Tanggal" htmlFor="expense-date">
+                      <input id="expense-date" type="date" required value={expenseForm.date} onChange={e => setExpenseForm({ ...expenseForm, date: e.target.value })} className="input" />
+                    </Field>
+                    <Field label="Kriteria pengeluaran" htmlFor="expense-criteria">
+                      <select id="expense-criteria" value={expenseForm.criteria} onChange={e => setExpenseForm({ ...expenseForm, criteria: e.target.value })} className="input">
+                        {EXPENSE_CRITERIA.map(c => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                    </Field>
+                  </div>
+
+                  <input type="file" accept="image/*" ref={expenseFileInputRef} onChange={handleExpensePhoto} className="hidden" />
+                  {expenseForm.photo ? (
+                    <div className="flex items-center gap-3 p-3 bg-raised rounded-2xl">
+                      <img src={expenseForm.photo} alt="Foto kwitansi terlampir" className="w-14 h-14 flex-none rounded-xl object-cover" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm font-semibold">Kwitansi terlampir</p>
+                        <p className="mt-0.5 text-xs text-muted">Ikut tersimpan bersama transaksi.</p>
+                      </div>
+                      <button type="button" onClick={() => setExpenseForm(prev => ({ ...prev, photo: null }))} aria-label="Hapus foto kwitansi" className="icon-btn !bg-transparent hover:!bg-down/15 hover:text-down"><XCircle className="w-5 h-5" /></button>
+                    </div>
+                  ) : (
+                    <button type="button" onClick={() => expenseFileInputRef.current?.click()} disabled={isScanning} className="w-full min-h-[60px] flex items-center justify-center gap-2.5 rounded-2xl border border-dashed border-white/20 text-sm font-semibold text-muted hover:text-fg hover:border-lime transition-colors disabled:opacity-60">
+                      {isScanning ? <Loader2 className="w-5 h-5 animate-spin" /> : <Camera className="w-5 h-5 text-lime" />}
+                      {isScanning ? 'Memproses foto...' : 'Foto kwitansi (opsional)'}
+                    </button>
+                  )}
+
+                  <button type="submit" disabled={isLoading || isScanning} className="btn-primary w-full">
+                    {isLoading ? <Loader2 className="w-5 h-5 animate-spin" /> : <CheckCircle className="w-5 h-5" />}
+                    {isLoading ? 'Menyimpan...' : 'Simpan pengeluaran'}
+                  </button>
+                </form>
+              ) : entryMode === 'request' ? (
                 <form onSubmit={handleRequestSubmit} className="mt-6 space-y-5">
                   <div>
                     <h2 className="text-lg font-bold">Ajukan pengeluaran</h2>
@@ -1142,7 +1254,7 @@ export default function PettyCashApp() {
                       <tbody className="divide-y divide-line">
                         {journalRows.map(t => {
                           const isPemasukan = t.type === 'Pemasukan';
-                          const meta = [t.criteria && t.criteria !== 'Pemasukan Kas' ? t.criteria : null, TL_LIST.includes(t.petugas) ? t.petugas : null].filter(Boolean).join(' · ');
+                          const meta = [t.criteria && t.criteria !== 'Pemasukan Kas' ? t.criteria : null, TL_LIST.includes(t.petugas) || t.petugas === 'Manager' ? t.petugas : null].filter(Boolean).join(' · ');
                           return (
                             <tr key={t.id} className="hover:bg-white/[0.025] transition-colors">
                               <td className="pl-5 pr-3 py-3.5 text-muted whitespace-nowrap">{shortDate(t.date)}</td>
@@ -1172,7 +1284,7 @@ export default function PettyCashApp() {
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
                               <p className="text-sm font-semibold break-words">{t.description}</p>
-                              <p className="mt-1 text-xs text-muted">{shortDate(t.date)}{t.criteria && t.criteria !== 'Pemasukan Kas' ? ` · ${t.criteria}` : ''}{TL_LIST.includes(t.petugas) ? ` · ${t.petugas}` : ''}</p>
+                              <p className="mt-1 text-xs text-muted">{shortDate(t.date)}{t.criteria && t.criteria !== 'Pemasukan Kas' ? ` · ${t.criteria}` : ''}{TL_LIST.includes(t.petugas) || t.petugas === 'Manager' ? ` · ${t.petugas}` : ''}</p>
                               {sourceTag(t) && <p className="mt-1.5">{sourceTag(t)}</p>}
                             </div>
                             <p className={`tabular flex-none text-sm font-bold ${isPemasukan ? 'text-up' : 'text-down'}`}>{isPemasukan ? '+' : '−'}{formatRp(t.amount)}</p>
