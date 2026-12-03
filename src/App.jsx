@@ -596,8 +596,10 @@ export default function PettyCashApp() {
       (t.petugas && t.petugas.toLowerCase().includes(query)) ||
       (t.requestCode && t.requestCode.toLowerCase().includes(query))
     );
+    // Tampilan jurnal: terbaru di atas. Ekspor dan cetak (all) tetap urut kronologis.
+    const newestFirst = [...searched].sort((a, b) => (new Date(b.date) - new Date(a.date)) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
     const totalPages = Math.ceil(searched.length / ITEMS_PER_PAGE) || 1;
-    const paginated = searched.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
+    const paginated = newestFirst.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
     return { all: searched, data: paginated, totalPages, totalItems: searched.length };
   }, [periodData, searchQuery, currentPage]);
 
